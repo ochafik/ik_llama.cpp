@@ -116,6 +116,18 @@ MTMD_API bool mtmd_support_vision(mtmd_context * ctx);
 // whether the current model supports audio input
 MTMD_API bool mtmd_support_audio(mtmd_context * ctx);
 
+// Encode a (reference, current) frame pair for video pair2d mode.
+// frame_ref / frame_cur: RGB f32, NHWC, length nx*ny*3 each.
+// out_embd: pre-allocated, n_tokens_per_pair * n_embd floats.
+// Returns 0 on success, non-zero on failure.
+// (ik_llama port: pair2d only — no conv3d path.)
+MTMD_API int32_t mtmd_encode_video_pair(mtmd_context * ctx,
+                                        int32_t        nx,
+                                        int32_t        ny,
+                                        const float  * frame_ref,
+                                        const float  * frame_cur,
+                                        float        * out_embd);
+
 // get audio bitrate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_bitrate(mtmd_context * ctx);

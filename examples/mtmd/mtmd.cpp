@@ -857,6 +857,18 @@ bool mtmd_support_audio(mtmd_context * ctx) {
     return ctx->ctx_a != nullptr;
 }
 
+// ik_llama port: temporary stub. The full pair2d-via-clip-graph path is
+// implemented in step 2 of the port (clip.cpp ref/cur split). For step 1
+// this provides the symbol so vlib-video links; calls return -1.
+int32_t mtmd_encode_video_pair(mtmd_context * /*ctx*/,
+                               int32_t        /*nx*/,
+                               int32_t        /*ny*/,
+                               const float  * /*frame_ref*/,
+                               const float  * /*frame_cur*/,
+                               float        * /*out_embd*/) {
+    return -1;
+}
+
 int mtmd_get_audio_bitrate(mtmd_context * ctx) {
     if (!ctx->ctx_a) {
         return -1;
