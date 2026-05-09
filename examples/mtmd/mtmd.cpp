@@ -17,9 +17,11 @@
 struct mtmd_bitmap {
     uint32_t nx;
     uint32_t ny;
+    uint32_t nt = 1; // number of frames; >1 means a video / image sequence
     std::vector<unsigned char> data;
     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
     bool is_audio = false; // true if the bitmap is audio
+    bool is_seq   = false; // true if the bitmap is a video / image sequence
 };
 
 struct mtmd_image_tokens {
@@ -335,7 +337,8 @@ struct mtmd_context {
 
     // get clip ctx based on chunk type
     clip_ctx * get_clip_ctx(const mtmd_input_chunk * chunk) const {
-        if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+        if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+            chunk->type == MTMD_INPUT_CHUNK_TYPE_VIDEO) {
             return ctx_v;
         } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
             return ctx_a;
@@ -773,7 +776,10 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         LOG_WRN("mtmd_encode_chunk has no effect for text chunks\n");
         return 0;
-    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+               chunk->type == MTMD_INPUT_CHUNK_TYPE_VIDEO) {
+        // Video chunks reuse the image-tokens carrier; vlib-video drives
+        // the actual pair2d encode via mtmd_encode_video_pair directly.
         if (!ctx->ctx_v) {
             LOG_ERR("%s: model does not support vision input\n", __func__);
             return 1;
@@ -857,15 +863,29 @@ bool mtmd_support_audio(mtmd_context * ctx) {
     return ctx->ctx_a != nullptr;
 }
 
-// ik_llama port: temporary stub. The full pair2d-via-clip-graph path is
-// implemented in step 2 of the port (clip.cpp ref/cur split). For step 1
-// this provides the symbol so vlib-video links; calls return -1.
+// ik_llama port: stubbed pair2d-via-clip-graph entry point.
+//
+// Mainline implements this on top of `clip_image_video_pair_encode` in
+// clip.cpp, which extends the per-arch clip_graph builder to emit two
+// distinct `inp_raw_ref` / `inp_raw_cur` input tensors and routes them
+// through patch_embeddings_0 / _1 respectively (mathematically equivalent
+// to a Conv3D(t=2, stride=2) — see VIDEO_CONV3D_CPP_DESIGN.md §3.3).
+//
+// In ik_llama the qwen2vl/qwen3vl graphs are inline at clip.cpp:776/964
+// (no clip_graph helper class, no models/qwen{2,3}vl.cpp split), so the
+// ref/cur split needs the equivalent inline edits. That work is deferred
+// to a follow-up port pass; vlib-video's unit tests use the stub encoder
+// (no model required), and the integration smoke test will fail loudly
+// here with -1 until this is filled in.
 int32_t mtmd_encode_video_pair(mtmd_context * /*ctx*/,
                                int32_t        /*nx*/,
                                int32_t        /*ny*/,
                                const float  * /*frame_ref*/,
                                const float  * /*frame_cur*/,
                                float        * /*out_embd*/) {
+    LOG_WRN("mtmd_encode_video_pair: not implemented in ik_llama port; "
+            "call falls back to error. See clip.cpp inline qwen2vl/qwen3vl "
+            "graphs (lines 776/964) for ref/cur split TODO.\n");
     return -1;
 }
 
@@ -907,6 +927,19 @@ mtmd_bitmap * mtmd_bitmap_init_from_audio(size_t n_samples,
     return bitmap;
 }
 
+mtmd_bitmap * mtmd_bitmap_init_from_seq(uint32_t nx, uint32_t ny, uint32_t nt,
+                                        const unsigned char * data) {
+    mtmd_bitmap * bitmap = new mtmd_bitmap;
+    bitmap->nx = nx;
+    bitmap->ny = ny;
+    bitmap->nt = nt;
+    bitmap->is_seq = (nt > 1);
+    size_t data_size = (size_t)nx * (size_t)ny * 3 * (size_t)nt;
+    bitmap->data.resize(data_size);
+    std::memcpy(bitmap->data.data(), data, data_size);
+    return bitmap;
+}
+
 uint32_t mtmd_bitmap_get_nx(const mtmd_bitmap * bitmap) {
     return bitmap->nx;
 }
@@ -925,6 +958,14 @@ size_t mtmd_bitmap_get_n_bytes(const mtmd_bitmap * bitmap) {
 
 bool mtmd_bitmap_is_audio(const mtmd_bitmap * bitmap) {
     return bitmap->is_audio;
+}
+
+uint32_t mtmd_bitmap_get_nt(const mtmd_bitmap * bitmap) {
+    return bitmap->nt;
+}
+
+bool mtmd_bitmap_is_seq(const mtmd_bitmap * bitmap) {
+    return bitmap->is_seq;
 }
 
 const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap) {
@@ -984,7 +1025,8 @@ const llama_token * mtmd_input_chunk_get_tokens_text(const mtmd_input_chunk * ch
 }
 
 const mtmd_image_tokens * mtmd_input_chunk_get_tokens_image(const mtmd_input_chunk * chunk) {
-    if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+        chunk->type == MTMD_INPUT_CHUNK_TYPE_VIDEO) {
         return chunk->tokens_image.get();
     }
     return nullptr;
@@ -993,7 +1035,8 @@ const mtmd_image_tokens * mtmd_input_chunk_get_tokens_image(const mtmd_input_chu
 size_t mtmd_input_chunk_get_n_tokens(const mtmd_input_chunk * chunk) {
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         return chunk->tokens_text.size();
-    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+               chunk->type == MTMD_INPUT_CHUNK_TYPE_VIDEO) {
         return mtmd_image_tokens_get_n_tokens(chunk->tokens_image.get());
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         return chunk->tokens_audio->n_tokens;
@@ -1005,7 +1048,8 @@ size_t mtmd_input_chunk_get_n_tokens(const mtmd_input_chunk * chunk) {
 llama_pos mtmd_input_chunk_get_n_pos(const mtmd_input_chunk * chunk) {
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         return chunk->tokens_text.size();
-    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+               chunk->type == MTMD_INPUT_CHUNK_TYPE_VIDEO) {
         return mtmd_image_tokens_get_n_pos(chunk->tokens_image.get());
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         return chunk->tokens_audio->n_tokens;
@@ -1015,7 +1059,8 @@ llama_pos mtmd_input_chunk_get_n_pos(const mtmd_input_chunk * chunk) {
 }
 
 const char * mtmd_input_chunk_get_id(const mtmd_input_chunk * chunk) {
-    if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+    if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+        chunk->type == MTMD_INPUT_CHUNK_TYPE_VIDEO) {
         return chunk->tokens_image->id.c_str();
     } else if (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
         return chunk->tokens_audio->id.c_str();
