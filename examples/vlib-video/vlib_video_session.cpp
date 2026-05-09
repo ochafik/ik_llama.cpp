@@ -97,6 +97,17 @@ public:
         m_pending_rewind_floor = rewind_floor;
         m_pending_pop_grid     = false;
 
+        // Step 3b (ik_llama): hybrid/recurrent models need an SSM-state
+        // snapshot before this frame so that on the do_nothing branch we
+        // can drop the saved checkpoint (== keep recurrent state advanced,
+        // matching MLX ghost-memory). We deliberately do NOT call
+        // llama_spec_ckpt_restore here — restoring the snapshot would
+        // defeat the ghost-memory semantic.
+        const bool has_recurrent = m_model && llama_model_has_recurrent(m_model);
+        if (has_recurrent) {
+            llama_spec_ckpt_save(m_lctx, m_seq_id);
+        }
+
         // Step 4: reference frame selection.
         const float * ref = m_ref_set ? m_ref_frame.data() : frame_rgb_data;
 
@@ -161,6 +172,12 @@ public:
             // ik_llama: API takes llama_context * directly, not llama_memory_t.
             llama_kv_cache_seq_rm(m_lctx, m_seq_id, rewind_floor, -1);
             m_n_past = rewind_floor;
+            // Hybrid/recurrent: discard the snapshot (== don't restore SSM
+            // state). This keeps the ghost-memory effect on do_nothing; the
+            // recurrent layers retain whatever they integrated this frame.
+            if (has_recurrent) {
+                llama_spec_ckpt_discard(m_lctx);
+            }
             // Pop the cumulative grid entry we pushed for this frame.
             if (!m_grid_thw.empty()) {
                 m_grid_thw.pop_back();
@@ -171,6 +188,10 @@ public:
         }
 
         // Speak / note / other: cur becomes the new ref; n_past stays advanced.
+        // Drop the saved recurrent checkpoint — we're committing this frame.
+        if (has_recurrent) {
+            llama_spec_ckpt_discard(m_lctx);
+        }
         consume_frame(frame_rgb_data);
         if (name == "speak") {
             result.kind = ACTION_SPEAK;
