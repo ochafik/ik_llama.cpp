@@ -339,6 +339,8 @@ enum ggml_metal_kernel_type {
     GGML_METAL_KERNEL_TYPE_ROPE_NEOX_F16,
     GGML_METAL_KERNEL_TYPE_IM2COL_F16,
     GGML_METAL_KERNEL_TYPE_IM2COL_F32,
+    GGML_METAL_KERNEL_TYPE_CONV_3D_F16_F32,
+    GGML_METAL_KERNEL_TYPE_CONV_3D_F32_F32,
     GGML_METAL_KERNEL_TYPE_UPSCALE_F32,
     GGML_METAL_KERNEL_TYPE_PAD_F32,
     GGML_METAL_KERNEL_TYPE_ARANGE_F32,
@@ -1007,6 +1009,8 @@ static struct ggml_backend_metal_context * ggml_metal_init(int n_cb) {
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_ROPE_NEOX_F16,                 rope_neox_f16,                  true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_IM2COL_F16,                    im2col_f16,                     true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_IM2COL_F32,                    im2col_f32,                     true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_CONV_3D_F16_F32,               conv_3d_f16_f32,                true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_CONV_3D_F32_F32,               conv_3d_f32_f32,                true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_UPSCALE_F32,                   upscale_f32,                    true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_PAD_F32,                       pad_f32,                        true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_TIMESTEP_EMBEDDING_F32,        timestep_embedding_f32,         true);
@@ -1190,6 +1194,10 @@ static bool ggml_metal_supports_op(const struct ggml_backend_metal_context * ctx
         case GGML_OP_ROPE:
         case GGML_OP_IM2COL:
             return true;
+        case GGML_OP_CONV_3D:
+            return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                    op->src[1]->type == GGML_TYPE_F32 &&
+                    op->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
         case GGML_OP_POOL_2D:
             return false;
@@ -3413,6 +3421,101 @@ static void ggml_metal_encode_node(
                 [encoder setBytes:&d1      length:sizeof( int32_t) atIndex:12];
 
                 [encoder dispatchThreadgroups:MTLSizeMake(IC, OH, OW) threadsPerThreadgroup:MTLSizeMake(N, KH, KW)];
+            } break;
+        case GGML_OP_CONV_3D:
+            {
+                GGML_ASSERT(src1->type == GGML_TYPE_F32);
+                GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+
+                typedef struct {
+                    int32_t  IW;
+                    int32_t  IH;
+                    int32_t  ID;
+                    int32_t  OW;
+                    int32_t  OH;
+                    int32_t  OD;
+                    int32_t  KW;
+                    int32_t  KH;
+                    int32_t  KD;
+                    int32_t  s0;
+                    int32_t  s1;
+                    int32_t  s2;
+                    int32_t  p0;
+                    int32_t  p1;
+                    int32_t  p2;
+                    int32_t  d0;
+                    int32_t  d1;
+                    int32_t  d2;
+                    int32_t  IC;
+                    int32_t  N;
+                    int32_t  OC;
+                    uint64_t nb00;
+                    uint64_t nb01;
+                    uint64_t nb02;
+                    uint64_t nb03;
+                    uint64_t nb10;
+                    uint64_t nb11;
+                    uint64_t nb12;
+                    uint64_t nb13;
+                    uint64_t nb0;
+                    uint64_t nb1;
+                    uint64_t nb2;
+                    uint64_t nb3;
+                } ggml_metal_kargs_conv_3d;
+
+                const int32_t s0 = ((const int32_t *)(dst->op_params))[0];
+                const int32_t s1 = ((const int32_t *)(dst->op_params))[1];
+                const int32_t s2 = ((const int32_t *)(dst->op_params))[2];
+                const int32_t p0 = ((const int32_t *)(dst->op_params))[3];
+                const int32_t p1 = ((const int32_t *)(dst->op_params))[4];
+                const int32_t p2 = ((const int32_t *)(dst->op_params))[5];
+                const int32_t d0 = ((const int32_t *)(dst->op_params))[6];
+                const int32_t d1 = ((const int32_t *)(dst->op_params))[7];
+                const int32_t d2 = ((const int32_t *)(dst->op_params))[8];
+                const int32_t IC = ((const int32_t *)(dst->op_params))[9];
+                const int32_t N  = ((const int32_t *)(dst->op_params))[10];
+                const int32_t OC = ((const int32_t *)(dst->op_params))[11];
+
+                ggml_metal_kargs_conv_3d args = {
+                    /*.IW =*/ (int32_t)src1->ne[0],
+                    /*.IH =*/ (int32_t)src1->ne[1],
+                    /*.ID =*/ (int32_t)src1->ne[2],
+                    /*.OW =*/ (int32_t)dst->ne[0],
+                    /*.OH =*/ (int32_t)dst->ne[1],
+                    /*.OD =*/ (int32_t)dst->ne[2],
+                    /*.KW =*/ (int32_t)src0->ne[0],
+                    /*.KH =*/ (int32_t)src0->ne[1],
+                    /*.KD =*/ (int32_t)src0->ne[2],
+                    s0, s1, s2,
+                    p0, p1, p2,
+                    d0, d1, d2,
+                    IC, N, OC,
+                    src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                    src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                    dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3],
+                };
+
+                id<MTLComputePipelineState> pipeline = nil;
+                switch (src0->type) {
+                    case GGML_TYPE_F32: pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_CONV_3D_F32_F32].pipeline; break;
+                    case GGML_TYPE_F16: pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_CONV_3D_F16_F32].pipeline; break;
+                    default: GGML_ABORT("fatal error: unsupported conv_3d kernel type");
+                }
+
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBytes:&args      length:sizeof(args) atIndex:0];
+                [encoder setBuffer:id_src0   offset:offs_src0    atIndex:1];
+                [encoder setBuffer:id_src1   offset:offs_src1    atIndex:2];
+                [encoder setBuffer:id_dst    offset:offs_dst     atIndex:3];
+
+                const int nth0 = 32; // SIMD width
+                const int64_t spatial_volume = (int64_t)args.OW * args.OH * args.OD;
+                const int64_t ntg0 = (spatial_volume + nth0 - 1) / nth0;
+                const int64_t ntg1 = args.OC;
+                const int64_t ntg2 = args.N;
+
+                [encoder dispatchThreadgroups:MTLSizeMake(ntg0, ntg1, ntg2)
+                        threadsPerThreadgroup:MTLSizeMake(nth0, 1, 1)];
             } break;
         case GGML_OP_UPSCALE:
             {
