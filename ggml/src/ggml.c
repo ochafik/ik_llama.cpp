@@ -4281,6 +4281,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "CONV_2D",
     "CONV_2D_DW",
+    "IM2COL_3D",
+    "CONV_3D",
 
     "FLASH_ATTN_EXT",
     "FLASH_ATTN_BACK",
@@ -4322,7 +4324,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FUSED_RMS_RMS_ADD",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -4401,6 +4403,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "conv_2d(x)",
     "conv_2d_dw(x)",
+    "im2col_3d(x)",
+    "conv_3d(x)",
 
     "flash_attn_ext(x)",
     "flash_attn_back(x)",
@@ -4443,7 +4447,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
