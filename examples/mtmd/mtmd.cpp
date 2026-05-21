@@ -863,30 +863,57 @@ bool mtmd_support_audio(mtmd_context * ctx) {
     return ctx->ctx_a != nullptr;
 }
 
-// ik_llama port: stubbed pair2d-via-clip-graph entry point.
-//
-// Mainline implements this on top of `clip_image_video_pair_encode` in
-// clip.cpp, which extends the per-arch clip_graph builder to emit two
-// distinct `inp_raw_ref` / `inp_raw_cur` input tensors and routes them
-// through patch_embeddings_0 / _1 respectively (mathematically equivalent
-// to a Conv3D(t=2, stride=2) — see VIDEO_CONV3D_CPP_DESIGN.md §3.3).
-//
-// In ik_llama the qwen2vl/qwen3vl graphs are inline at clip.cpp:776/964
-// (no clip_graph helper class, no models/qwen{2,3}vl.cpp split), so the
-// ref/cur split needs the equivalent inline edits. That work is deferred
-// to a follow-up port pass; vlib-video's unit tests use the stub encoder
-// (no model required), and the integration smoke test will fail loudly
-// here with -1 until this is filled in.
-int32_t mtmd_encode_video_pair(mtmd_context * /*ctx*/,
-                               int32_t        /*nx*/,
-                               int32_t        /*ny*/,
-                               const float  * /*frame_ref*/,
-                               const float  * /*frame_cur*/,
-                               float        * /*out_embd*/) {
-    LOG_WRN("mtmd_encode_video_pair: not implemented in ik_llama port; "
-            "call falls back to error. See clip.cpp inline qwen2vl/qwen3vl "
-            "graphs (lines 776/964) for ref/cur split TODO.\n");
-    return -1;
+// Encode a (reference, current) frame pair through Qwen2/2.5/3-VL's
+// vision tower as a real Conv3D(t=2). Delegates to
+// clip_image_video_pair_encode, which patches the per-arch clip_graph
+// builder to emit distinct inp_raw_ref / inp_raw_cur inputs routed
+// through patch_embeddings_0 / _1 respectively. See
+// VIDEO_CONV3D_CPP_DESIGN.md §3.3.
+int32_t mtmd_encode_video_pair(mtmd_context * ctx,
+                               int32_t        nx,
+                               int32_t        ny,
+                               const float  * frame_ref,
+                               const float  * frame_cur,
+                               float        * out_embd) {
+    if (ctx == nullptr || ctx->ctx_v == nullptr) {
+        LOG_ERR("%s: mtmd_context has no vision encoder\n", __func__);
+        return -1;
+    }
+    if (frame_ref == nullptr || frame_cur == nullptr || out_embd == nullptr) {
+        LOG_ERR("%s: null buffer (ref=%p, cur=%p, out=%p)\n",
+                __func__, (const void *)frame_ref, (const void *)frame_cur, (const void *)out_embd);
+        return -1;
+    }
+    if (nx <= 0 || ny <= 0) {
+        LOG_ERR("%s: invalid frame dims %dx%d\n", __func__, nx, ny);
+        return -1;
+    }
+
+    // Stage both frames into clip_image_f32 (matches the layout
+    // mtmd_image_preprocess produces — interleaved RGB f32, length nx*ny*3).
+    const size_t n_floats = (size_t)nx * ny * 3;
+
+    clip_image_f32_ptr ref_img(clip_image_f32_init());
+    ref_img->nx = nx;
+    ref_img->ny = ny;
+    ref_img->buf.assign(frame_ref, frame_ref + n_floats);
+
+    clip_image_f32_ptr cur_img(clip_image_f32_init());
+    cur_img->nx = nx;
+    cur_img->ny = ny;
+    cur_img->buf.assign(frame_cur, frame_cur + n_floats);
+
+    bool ok = clip_image_video_pair_encode(ctx->ctx_v, ctx->n_threads,
+                                           ref_img.get(), cur_img.get(),
+                                           out_embd);
+    if (!ok) {
+        LOG_ERR("%s: clip_image_video_pair_encode failed\n", __func__);
+        return -1;
+    }
+
+    // Return the token count of the output embedding (one pair → one
+    // temporal slot worth of patches, computed by the projector).
+    return clip_n_output_tokens(ctx->ctx_v, ref_img.get());
 }
 
 int mtmd_get_audio_bitrate(mtmd_context * ctx) {
