@@ -548,6 +548,13 @@ struct clip_graph {
     // we only support single image per batch
     const clip_image_f32 & img;
 
+    // when true, the Qwen2-VL / Qwen3-VL stem uses two distinct input
+    // tensors (`inp_raw_ref` + `inp_raw_cur`) routed through
+    // patch_embeddings_0 / _1 respectively — i.e. a real Conv3D(t=2) on
+    // the (ref, cur) pair rather than the degenerate "two Conv2D heads on
+    // the same frame" pattern. Graph topology is identical otherwise.
+    bool video_pair_mode = false;
+
     const int patch_size;
     const int n_patches_x;
     const int n_patches_y;
@@ -773,15 +780,28 @@ struct clip_graph {
 
         int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
 
-        ggml_tensor * inp_raw = build_inp_raw();
-        ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+        // Conv3D(t=2, stride=2) on the (reference, current) pair is
+        // mathematically identical to: Conv2D(patch_embeddings_0, ref) +
+        // Conv2D(patch_embeddings_1, cur). With video_pair_mode, ref/cur
+        // are distinct inputs; otherwise both halves see the same frame
+        // (the upstream behaviour for static images).
+        ggml_tensor * inp_raw_ref;
+        ggml_tensor * inp_raw_cur;
+        if (video_pair_mode) {
+            inp_raw_ref = build_inp_raw_named("inp_raw_ref");
+            inp_raw_cur = build_inp_raw_named("inp_raw_cur");
+        } else {
+            inp_raw_ref = build_inp_raw();
+            inp_raw_cur = inp_raw_ref;
+        }
+        ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw_ref, patch_size, patch_size, 0, 0, 1, 1);
 
         GGML_ASSERT(img.nx % (patch_size * 2) == 0);
         GGML_ASSERT(img.ny % (patch_size * 2) == 0);
 
         // second conv dimension
         {
-            auto inp_1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+            auto inp_1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw_cur, patch_size, patch_size, 0, 0, 1, 1);
             inp = ggml_add(ctx0, inp, inp_1);
 
             inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
@@ -961,15 +981,26 @@ struct clip_graph {
 
         int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
 
-        ggml_tensor * inp_raw = build_inp_raw();
-        ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+        // Conv3D(t=2, stride=2) on the (reference, current) pair via two
+        // 2D heads — see comment in build_qwen2vl. patch_embeddings_0/_1
+        // are the GGUF-stored KT slices of the original 5D weight.
+        ggml_tensor * inp_raw_ref;
+        ggml_tensor * inp_raw_cur;
+        if (video_pair_mode) {
+            inp_raw_ref = build_inp_raw_named("inp_raw_ref");
+            inp_raw_cur = build_inp_raw_named("inp_raw_cur");
+        } else {
+            inp_raw_ref = build_inp_raw();
+            inp_raw_cur = inp_raw_ref;
+        }
+        ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw_ref, patch_size, patch_size, 0, 0, 1, 1);
 
         GGML_ASSERT(img.nx % (patch_size * 2) == 0);
         GGML_ASSERT(img.ny % (patch_size * 2) == 0);
 
         // second conv dimension
         {
-            auto inp_1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+            auto inp_1 = ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw_cur, patch_size, patch_size, 0, 0, 1, 1);
             inp = ggml_add(ctx0, inp, inp_1);
 
             inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
@@ -2506,6 +2537,16 @@ private:
         return inp_raw;
     }
 
+    // Variant used by the video-pair stem on Qwen2-VL / Qwen3-VL: same
+    // shape as build_inp_raw, but with a caller-chosen tensor name so the
+    // upload site can distinguish ref vs cur.
+    ggml_tensor * build_inp_raw_named(const char * name, int channels = 3) {
+        ggml_tensor * inp_raw = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, img.nx, img.ny, channels);
+        ggml_set_name(inp_raw, name);
+        ggml_set_input(inp_raw);
+        return inp_raw;
+    }
+
     ggml_tensor * build_norm(
             ggml_tensor * cur,
             ggml_tensor * mw,
@@ -2849,9 +2890,18 @@ private:
     }
 };
 
-static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs) {
+static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32_batch & imgs, bool video_pair_mode = false) {
     GGML_ASSERT(imgs.entries.size() == 1 && "n_batch > 1 is not supported");
     clip_graph graph(ctx, *imgs.entries[0]);
+    graph.video_pair_mode = video_pair_mode;
+
+    if (video_pair_mode) {
+        const auto pt = ctx->proj_type();
+        GGML_ASSERT((pt == PROJECTOR_TYPE_QWEN2VL ||
+                     pt == PROJECTOR_TYPE_QWEN25VL ||
+                     pt == PROJECTOR_TYPE_QWEN3VL) &&
+                    "video_pair_mode only supported on Qwen2-VL / Qwen2.5-VL / Qwen3-VL");
+    }
 
     ggml_cgraph * res;
 
@@ -5190,7 +5240,16 @@ bool clip_image_encode(struct clip_ctx * ctx, const int n_threads, clip_image_f3
     return clip_image_batch_encode(ctx, n_threads, &imgs, vec);
 }
 
-bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_image_f32_batch * imgs_c_ptr, float * vec) {
+// When `cur_img_for_video_pair` is non-null, runs the encode in
+// video-pair mode: imgs.entries[0] is the reference frame, the second
+// arg is the current frame, and the Qwen-VL stem becomes a real
+// Conv3D(t=2) instead of the degenerate two-conv-on-same-frame pattern.
+// See VIDEO_CONV3D_CPP_DESIGN.md §3.3.
+static bool clip_image_batch_encode_impl(
+        clip_ctx * ctx, const int n_threads,
+        const clip_image_f32_batch * imgs_c_ptr,
+        const clip_image_f32 * cur_img_for_video_pair,
+        float * vec) {
     const clip_image_f32_batch & imgs = *imgs_c_ptr;
     int batch_size = imgs.entries.size();
 
@@ -5200,9 +5259,21 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         return false; // only support batch size of 1
     }
 
+    const bool video_pair_mode = (cur_img_for_video_pair != nullptr);
+    if (video_pair_mode) {
+        if (cur_img_for_video_pair->nx != imgs.entries[0]->nx ||
+            cur_img_for_video_pair->ny != imgs.entries[0]->ny) {
+            LOG_ERR("%s: video-pair frames must have identical preprocessed dims (ref=%dx%d, cur=%dx%d)\n",
+                    __func__,
+                    imgs.entries[0]->nx, imgs.entries[0]->ny,
+                    cur_img_for_video_pair->nx, cur_img_for_video_pair->ny);
+            return false;
+        }
+    }
+
     // build the inference graph
     ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs);
+    ggml_cgraph * gf = clip_image_build_graph(ctx, imgs, video_pair_mode);
     ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
 
     // set inputs
@@ -5264,25 +5335,55 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         // └─────┘ │
         //   ──────┘ x B
 
-        for (size_t i = 0; i < imgs.entries.size(); i++) {
-            const int nx = imgs.entries[i]->nx;
-            const int ny = imgs.entries[i]->ny;
-            const int n = nx * ny;
+        // Channel-unrolled upload (W*H*3, contiguous per-channel rows).
+        // Encapsulated as a lambda so video-pair mode can run it twice
+        // — once for the reference frame, once for the current frame —
+        // and bind each to its own named input tensor in the graph.
+        auto upload_image_to = [&](const clip_image_f32 & im, const char * tensor_name) {
+            const int nx = im.nx;
+            const int ny = im.ny;
+            const int n  = nx * ny;
+            std::vector<float> buf(3 * n);
+            for (int y = 0; y < ny; y++) {
+                for (int x = 0; x < nx; x++) {
+                    size_t base_src = 3 * (y * nx + x);
+                    size_t base_dst =      y * nx + x;
+                    buf[          base_dst] = im.buf[base_src    ];
+                    buf[1 * n  +  base_dst] = im.buf[base_src + 1];
+                    buf[2 * n  +  base_dst] = im.buf[base_src + 2];
+                }
+            }
+            set_input_f32(tensor_name, buf);
+        };
 
-            for (int b = 0; b < batch_size; b++) {
-                float * batch_entry = inp_raw.data() + b * (3*n);
-                for (int y = 0; y < ny; y++) {
-                    for (int x = 0; x < nx; x++) {
-                        size_t base_src = 3*(y * nx + x); // idx of the first channel
-                        size_t base_dst =    y * nx + x;  // idx of the first channel
-                        batch_entry[      base_dst] = imgs.entries[b]->buf[base_src    ];
-                        batch_entry[1*n + base_dst] = imgs.entries[b]->buf[base_src + 1];
-                        batch_entry[2*n + base_dst] = imgs.entries[b]->buf[base_src + 2];
+        if (video_pair_mode) {
+            // imgs.entries[0] is the reference frame; cur_img_for_video_pair
+            // is the current frame. Each routed to a separate Conv2D head
+            // — see build_qwen3vl / build_qwen2vl with video_pair_mode.
+            upload_image_to(*imgs.entries[0],          "inp_raw_ref");
+            upload_image_to(*cur_img_for_video_pair,   "inp_raw_cur");
+            (void)inp_raw; // unused in this branch
+        } else {
+            for (size_t i = 0; i < imgs.entries.size(); i++) {
+                const int nx = imgs.entries[i]->nx;
+                const int ny = imgs.entries[i]->ny;
+                const int n = nx * ny;
+
+                for (int b = 0; b < batch_size; b++) {
+                    float * batch_entry = inp_raw.data() + b * (3*n);
+                    for (int y = 0; y < ny; y++) {
+                        for (int x = 0; x < nx; x++) {
+                            size_t base_src = 3*(y * nx + x); // idx of the first channel
+                            size_t base_dst =    y * nx + x;  // idx of the first channel
+                            batch_entry[      base_dst] = imgs.entries[b]->buf[base_src    ];
+                            batch_entry[1*n + base_dst] = imgs.entries[b]->buf[base_src + 1];
+                            batch_entry[2*n + base_dst] = imgs.entries[b]->buf[base_src + 2];
+                        }
                     }
                 }
             }
+            set_input_f32("inp_raw", inp_raw);
         }
-        set_input_f32("inp_raw", inp_raw);
 
     } else {
         // audio input
@@ -5572,6 +5673,27 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     }
 
     return true;
+}
+
+bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_image_f32_batch * imgs_c_ptr, float * vec) {
+    return clip_image_batch_encode_impl(ctx, n_threads, imgs_c_ptr, /*cur_img_for_video_pair=*/nullptr, vec);
+}
+
+bool clip_image_video_pair_encode(struct clip_ctx * ctx, int n_threads,
+                                  const struct clip_image_f32 * ref_img,
+                                  const struct clip_image_f32 * cur_img,
+                                  float * vec) {
+    GGML_ASSERT(ref_img != nullptr);
+    GGML_ASSERT(cur_img != nullptr);
+
+    // Pack the reference frame into a single-entry batch (cur_img is
+    // routed separately to "inp_raw_cur" inside the impl).
+    clip_image_f32_batch imgs;
+    clip_image_f32_ptr ref_copy(clip_image_f32_init());
+    *ref_copy = *ref_img;
+    imgs.entries.push_back(std::move(ref_copy));
+
+    return clip_image_batch_encode_impl(ctx, n_threads, &imgs, cur_img, vec);
 }
 
 int clip_n_mmproj_embd(const struct clip_ctx * ctx) {

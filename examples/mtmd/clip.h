@@ -101,6 +101,17 @@ struct ggml_tensor * clip_get_newline_tensor(const struct clip_ctx * ctx);
 bool clip_image_encode      (struct clip_ctx * ctx, int n_threads, struct clip_image_f32 * img, float * vec);
 bool clip_image_batch_encode(struct clip_ctx * ctx, int n_threads, const struct clip_image_f32_batch * imgs, float * vec);
 
+// Encode a (reference, current) frame pair through Qwen2/2.5/3-VL's vision
+// tower as a real Conv3D(t=2, stride=2): ref → patch_embeddings_0,
+// cur → patch_embeddings_1, summed at the patch-embed stem (algebraically
+// equivalent to a single 5D conv with a t=2 kernel — see
+// VIDEO_CONV3D_CPP_DESIGN.md §3.3). Both images must have identical
+// preprocessed dimensions (nx, ny). Returns true on success.
+bool clip_image_video_pair_encode(struct clip_ctx * ctx, int n_threads,
+                                  const struct clip_image_f32 * ref_img,
+                                  const struct clip_image_f32 * cur_img,
+                                  float * vec);
+
 int clip_is_minicpmv(const struct clip_ctx * ctx);
 bool clip_is_glm(const struct clip_ctx * ctx);
 bool clip_is_qwen2vl(const struct clip_ctx * ctx);
