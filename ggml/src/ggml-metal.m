@@ -3501,6 +3501,10 @@ static void ggml_metal_encode_node(
                     case GGML_TYPE_F16: pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_CONV_3D_F16_F32].pipeline; break;
                     default: GGML_ABORT("fatal error: unsupported conv_3d kernel type");
                 }
+                if (pipeline == nil) {
+                    GGML_METAL_LOG_ERROR("%s: error: conv_3d pipeline is nil (src0->type=%d)\n", __func__, (int)src0->type);
+                    GGML_ABORT("conv_3d pipeline missing");
+                }
 
                 [encoder setComputePipelineState:pipeline];
                 [encoder setBytes:&args      length:sizeof(args) atIndex:0];

@@ -201,6 +201,7 @@ llama_build_and_test(
     peg-parser/tests.h
 )
 llama_build_and_test(test-regex-partial.cpp)
+llama_build_and_test(test-conv3d.cpp)
 
 # llama_target_and_test(test-opt.cpp) # SLOW
 
