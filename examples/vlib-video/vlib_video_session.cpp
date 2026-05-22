@@ -167,9 +167,20 @@ public:
         const std::string & name = tc.name;
         const bool is_ignore = (name == "do_nothing" || name == "ignore_frame");
         if (is_ignore) {
-            // Selective rewind. Recurrent state is intentionally NOT rolled
+            // MRoPE rewind sync — audited 2026-05-09 (see audit doc §2 / Gap #2).
+            // On ignore_frame we pop the cumulative {t,h,w} entry we pushed
+            // for this frame; the next process_frame call recomputes
+            // pos_0_t = sum(m_grid_thw[i].t) over the popped vector, which
+            // is the correct cumulative video-time for the next kept frame.
+            // ik_llama (like upstream llama.cpp) computes RoPE per-token from
+            // explicit positions supplied in batch.pos[] — there's no
+            // internal _rope_deltas accumulator (the MLX equivalent of which
+            // is the language model's `_rope_deltas` attribute) to resync.
+            // Trimming KV via llama_kv_cache_seq_rm + restoring m_n_past is
+            // sufficient. Hybrid/recurrent state is intentionally NOT rolled
             // back (matches MLX ghost-memory semantic).
-            // ik_llama: API takes llama_context * directly, not llama_memory_t.
+            //
+            // ik_llama: kv_cache_seq_rm takes llama_context * directly.
             llama_kv_cache_seq_rm(m_lctx, m_seq_id, rewind_floor, -1);
             m_n_past = rewind_floor;
             // Hybrid/recurrent: discard the snapshot (== don't restore SSM
